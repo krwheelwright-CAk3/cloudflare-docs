@@ -3,114 +3,133 @@ title: Quick start
 pcx_content_type: get-started
 sidebar:
   order: 1
-description: Build your first agent in 10 minutes — a counter with persistent state that syncs to a React frontend in real-time.
+description: Build your first agent on Cloudflare. Run the Pi harness in a Durable Object with the Agents SDK lifecycle, add a scheduler, and deploy it.
 products:
   - agents
 ---
 
 import {
+	PackageManagers,
+	Steps,
 	TypeScriptExample,
 	WranglerConfig,
-	PackageManagers,
-	Render,
 } from "~/components";
 
-Build AI agents that persist, think, and act. Agents run on Cloudflare's global network, maintain state across requests, and connect to clients in real-time via WebSockets.
+An agent on Cloudflare is a [Durable Object](/durable-objects/) with the Agents SDK [lifecycle](/agents/runtime/lifecycle/) installed. The lifecycle starts the capabilities you add to the object. The most important capability is the harness: the agent loop that calls the model, runs tools, and decides when the agent is done.
 
-**What you will build:** A counter agent with persistent state that syncs to a React frontend in real-time.
+In this guide, you run the [Pi harness](/agents/harnesses/pi/) on a Durable Object, send it prompts over HTTP, and add a scheduler that asks the agent for a plan every morning.
 
-**Time:** ~10 minutes
+You do not need an API key. The agent uses [Workers AI](/workers-ai/) through the `AI` binding.
 
-## Create a new project
+## Prerequisites
 
-<PackageManagers
-	type="create"
-	pkg="cloudflare@latest"
-	args={"--template cloudflare/agents-starter"}
-/>
+- A [Cloudflare account](https://dash.cloudflare.com/sign-up)
+- Node.js 22.19 or later
 
-Then install dependencies and start the dev server:
+## Create a project
 
-```sh
-cd agents-starter
-npm install
-npm run dev
-```
+<Steps>
 
-This creates a project with:
+1. Create a Worker project:
 
-- `src/server.ts` — Your agent code
-- `src/client.tsx` — React frontend
-- `wrangler.jsonc` — Cloudflare configuration
-- `tsconfig.json` — Extends `agents/tsconfig` for correct decorator and module settings
-- `vite.config.ts` — Includes the `agents/vite` plugin for decorator support
+   <PackageManagers
+   	type="create"
+   	pkg="cloudflare@latest"
+   	args="my-agent --type=hello-world --lang=ts"
+   />
 
-The starter template includes two important SDK integrations. If you are setting up a project manually, add both:
+2. Go to the project directory and install the Agents SDK and the Pi packages:
 
-**tsconfig.json** — extends `agents/tsconfig`, which sets `target: "ES2021"` and other recommended options:
+   ```sh
+   cd my-agent
+   ```
 
-```json
+   <PackageManagers pkg="agents @earendil-works/pi-durable @earendil-works/pi-ai @earendil-works/chord" />
+
+   The Pi packages are optional peer dependencies of `agents`. Each `agents` release supports one Pi minor version, so install the versions your package manager resolves for `agents`.
+
+</Steps>
+
+## Configure Wrangler
+
+Add the `AI` binding and a SQLite-backed Durable Object to your Wrangler configuration file:
+
+<WranglerConfig>
+
+```jsonc
 {
-	"extends": "agents/tsconfig"
+	"name": "my-agent",
+	"main": "src/index.ts",
+	"upload_source_maps": true,
+	"compatibility_date": "$today",
+	"compatibility_flags": ["nodejs_compat"],
+	"ai": {
+		"binding": "AI",
+	},
+	"durable_objects": {
+		"bindings": [{ "name": "Assistant", "class_name": "Assistant" }],
+	},
+	"exports": {
+		"Assistant": { "type": "durable-object", "storage": "sqlite" },
+	},
 }
 ```
 
-**vite.config.ts** — includes the `agents()` plugin, which handles TC39 decorator transforms (required for `@callable()` in Vite 8):
+</WranglerConfig>
+
+- `ai` adds the [Workers AI](/workers-ai/) binding as `env.AI`.
+- `exports` declares the class with `"storage": "sqlite"`. The lifecycle and the harness store their data in each object's SQLite database. Refer to [Durable Object class exports](/durable-objects/reference/durable-objects-migrations/).
+- The `agents` package requires the `nodejs_compat` flag.
+
+## Run a harness on a Durable Object
+
+Replace `src/index.ts` with an `Assistant` Durable Object that runs the Pi harness:
+
+<TypeScriptExample filename="src/index.ts">
 
 ```ts
-import { cloudflare } from "@cloudflare/vite-plugin";
-import react from "@vitejs/plugin-react";
-import agents from "agents/vite";
-import { defineConfig } from "vite";
+import { DurableObject } from "cloudflare:workers";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { routeAgentRequest } from "agents";
+import { PiHarness } from "agents/harness/pi";
+import { Lifecycle } from "agents/lifecycle";
+import { createAI } from "agents/models/pi-ai";
 
-export default defineConfig({
-	plugins: [agents(), react(), cloudflare()],
-});
-```
+export class Assistant extends DurableObject<Env> {
+	// Workers AI models, through the AI binding
+	readonly ai = createAI({ binding: this.env.AI });
+	// Pi's tools and prompt sections. Create one per object.
+	readonly registry = createRegistry();
 
-Open [http://localhost:5173](http://localhost:5173) to see your agent in action.
+	// The harness: the Pi agent loop, stored in this object's database
+	readonly harness = new PiHarness({
+		harness: ({ storage, context, onWake }) => {
+			const models = createModels();
+			models.setProvider(this.ai.provider);
+			return Harness.open(
+				storage,
+				{ models, registry: this.registry, onWake },
+				context,
+			);
+		},
+		defaults: { model: this.ai("@cf/zai-org/glm-5.3-flash") },
+	});
 
-## Your first agent
+	// The lifecycle starts the harness inside the Durable Object
+	readonly lifecycle = Lifecycle.install(this).use(this.harness);
 
-Build a simple counter agent from scratch. Replace `src/server.ts`:
-
-<TypeScriptExample>
-
-```ts title="src/server.ts"
-import { Agent, routeAgentRequest, callable } from "agents";
-
-// Define the state shape
-export type CounterState = {
-	count: number;
-};
-
-// Create the agent
-export class CounterAgent extends Agent<Env, CounterState> {
-	// Initial state for new instances
-	initialState: CounterState = { count: 0 };
-
-	// Methods marked with @callable can be called from the client
-	@callable()
-	increment() {
-		this.setState({ count: this.state.count + 1 });
-		return this.state.count;
-	}
-
-	@callable()
-	decrement() {
-		this.setState({ count: this.state.count - 1 });
-		return this.state.count;
-	}
-
-	@callable()
-	reset() {
-		this.setState({ count: 0 });
+	async onRequest(request: Request): Promise<Response> {
+		if (request.method !== "POST") {
+			return Response.json(await this.harness.messages());
+		}
+		const { status, text } = await this.harness.prompt(await request.text());
+		return Response.json({ status, text });
 	}
 }
 
-// Route requests to agents
 export default {
-	async fetch(request: Request, env: Env, ctx: ExecutionContext) {
+	async fetch(request: Request, env: Env): Promise<Response> {
 		return (
 			(await routeAgentRequest(request, env)) ??
 			new Response("Not found", { status: 404 })
@@ -121,122 +140,109 @@ export default {
 
 </TypeScriptExample>
 
-Update `wrangler.jsonc` to register the agent:
+Here is what each part does:
 
-<WranglerConfig>
+- `Assistant` extends the platform `DurableObject`. Each named instance is one agent, with its own SQLite database.
+- `PiHarness` is the harness. It runs the [Pi](https://pi.dev/) agent loop, stores the transcript in the object's database, and keeps a run going after the object is evicted from memory.
+- `createAI()` from `agents/models/pi-ai` connects Pi to Workers AI. `defaults.model` is the model a new session starts with.
+- `Lifecycle.install(this)` takes over the object's `fetch` and `alarm` handlers, and `.use(this.harness)` adds the harness. Do not define `fetch()` or `alarm()` on the class yourself.
+- `onRequest()` handles HTTP requests that no capability handled. A `POST` sends a prompt and waits for the answer. A `GET` returns the transcript.
+- `routeAgentRequest()` sends requests for `/agents/assistant/:name` to the `Assistant` instance called `:name`.
 
-```jsonc
-{
-	"name": "my-agent",
-	"main": "src/server.ts",
-	"upload_source_maps": true,
-	"compatibility_date": "$today",
-	"compatibility_flags": ["nodejs_compat"],
-	"durable_objects": {
-		"bindings": [
-			{
-				"name": "CounterAgent",
-				"class_name": "CounterAgent",
-			},
-		],
-	},
-	"migrations": [
-		{
-			"tag": "v1",
-			"new_sqlite_classes": ["CounterAgent"],
-		},
-	],
-}
+Generate types for the `Env` interface:
+
+```sh
+npx wrangler types
 ```
 
-</WranglerConfig>
+## Run the agent locally
 
-**Key points:**
+<Steps>
 
-- `name` in bindings becomes the property on `env` (for example, `env.CounterAgent`)
-- `class_name` must exactly match your exported class name
-- `new_sqlite_classes` enables SQLite storage for state persistence
-- `nodejs_compat` flag is required for the agents package
+1. Start the development server:
 
-## Connect from React
+   ```sh
+   npx wrangler dev
+   ```
 
-Replace `src/client.tsx`:
+   The `AI` binding always runs remotely, so Wrangler asks you to log in the first time.
 
-```tsx title="src/client.tsx"
-import "./styles.css";
-import { createRoot } from "react-dom/client";
-import { useState } from "react";
-import { useAgent } from "agents/react";
-import type { CounterAgent, CounterState } from "./server";
+2. In another terminal, send the agent called `demo` a prompt:
 
-export default function App() {
-	const [count, setCount] = useState(0);
+   ```sh
+   curl -X POST http://localhost:8787/agents/assistant/demo \
+     -d "What is 47 times 19? Reply with the number only."
+   ```
 
-	// Connect to the Counter agent
-	const agent = useAgent<CounterAgent, CounterState>({
-		agent: "CounterAgent",
-		onStateUpdate: (state) => setCount(state.count),
-	});
+   ```json output
+   { "status": "done", "text": "893" }
+   ```
 
-	return (
-		<div style={{ padding: "2rem", fontFamily: "system-ui" }}>
-			<h1>Counter Agent</h1>
-			<p style={{ fontSize: "3rem" }}>{count}</p>
-			<div style={{ display: "flex", gap: "1rem" }}>
-				<button onClick={() => agent.stub.decrement()}>-</button>
-				<button onClick={() => agent.stub.reset()}>Reset</button>
-				<button onClick={() => agent.stub.increment()}>+</button>
-			</div>
-		</div>
-	);
-}
+   `status` is `done` when the model answered, and `unanswered` when the run failed or was stopped.
 
-const root = createRoot(document.getElementById("root")!);
-root.render(<App />);
-```
+3. Read the transcript:
 
-Key points:
+   ```sh
+   curl http://localhost:8787/agents/assistant/demo
+   ```
 
-- `useAgent` connects to your agent via WebSocket
-- `onStateUpdate` fires whenever the agent's state changes
-- `agent.stub.methodName()` calls methods marked with `@callable()` on your agent
+</Steps>
 
-<Render file="what-just-happened" product="agents" />
+The transcript lives in the `demo` instance's database. A request to `/agents/assistant/another-name` reaches a different agent, with an empty transcript.
 
-## Connect from vanilla JavaScript
+## Add a capability
 
-If you are not using React:
+The harness and the other capabilities share the same lifecycle, so adding one is a new field and one more `.use()` call. Add a `Scheduler` that asks the agent for a plan every morning:
 
-<TypeScriptExample>
+<TypeScriptExample filename="src/index.ts">
 
 ```ts
-import { AgentClient } from "agents/client";
+// ...
+import { Scheduler } from "agents/schedules";
 
-const agent = new AgentClient({
-	agent: "CounterAgent",
-	name: "my-counter", // optional, defaults to "default"
-	onStateUpdate: (state) => {
-		console.log("New count:", state.count);
-	},
-});
+export class Assistant extends DurableObject<Env> {
+	readonly ai = createAI({ binding: this.env.AI });
+	readonly registry = createRegistry();
+	readonly harness = new PiHarness({/* ... */});
 
-// Call methods
-await agent.call("increment");
-await agent.call("reset");
+	readonly scheduler = new Scheduler({
+		callbacks: {
+			morningPlan: async () => {
+				await this.harness.submit("Write a two-line plan for today.");
+			},
+		},
+	});
+
+	readonly lifecycle = Lifecycle.install(this)
+		.use(this.harness)
+		.use(this.scheduler);
+
+	async onStart(): Promise<void> {
+		await this.scheduler.set("0 8 * * *", "morningPlan");
+	}
+
+	// onRequest() is unchanged
+}
 ```
 
 </TypeScriptExample>
 
+- `onStart()` runs each time the object starts, before it handles any work. After the first start, a cron schedule with the same callback and payload already exists, so `set()` does not add a second one.
+- `harness.submit()` returns once Pi has stored the prompt, before the model runs. The harness finishes the run in the background, and wakes the object if it was evicted.
+- `Scheduler` and `PiHarness` both keep their future work in the lifecycle's job queue, so they share the object's single alarm.
+
 ## Deploy to Cloudflare
 
 ```sh
-npm run deploy
+npx wrangler deploy
 ```
 
-Your agent is now live on Cloudflare's global network, running close to your users.
+Your agent is now running on Cloudflare's global network at `https://my-agent.<YOUR_SUBDOMAIN>.workers.dev/agents/assistant/demo`.
 
-<Render file="common-integration-patterns" product="agents" />
+## Next steps
 
-<Render file="troubleshooting" product="agents" />
-
-<Render file="next-steps" product="agents" />
+- [Pi harness](/agents/harnesses/pi/): stream events to clients, work with several sessions, and recover after eviction.
+- [Pi extensions](/agents/harnesses/pi/extensions/): give the model tools and system prompt sections.
+- [Learn the runtime](/agents/getting-started/learn-the-runtime/): add durable state and WebSockets, and connect a client that stays in sync.
+- [Schedule tasks](/agents/agent-class/schedule-tasks/): run work later, on an interval, or on a cron schedule.
+- [Lifecycle](/agents/runtime/lifecycle/): the request path, the job queue, and how capabilities start.
